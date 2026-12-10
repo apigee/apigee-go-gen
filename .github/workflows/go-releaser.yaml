@@ -16,35 +16,127 @@ name: apigee-go-gen-release
 on:
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
+concurrency:
+  group: apigee-go-gen-release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   goreleaser:
+    if: github.repository == 'apigee/apigee-go-gen'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      -
-        name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      -
-        name: Set up Go
-        uses: actions/setup-go@v4
-      -
-        name: Set up Node.js
-        uses: actions/setup-node@v5
+      - name: Validate release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="$(git describe --tags --exact-match 2>/dev/null || true)"
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "Error: HEAD must point to an exact git release tag (dispatch this workflow on a tag ref)."
+            exit 1
+          fi
+          echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
-      -
-        name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v5
+      - name: Run GoReleaser (build only)
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           distribution: goreleaser
           version: latest
-          args: release --clean
+          args: release --clean --skip=publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apigee-go-gen
           path: dist/*
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Stage release artifacts and trigger OSS Exit Gate
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.release_tag }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          STAGE_DIR="$(mktemp -d "${RUNNER_TEMP}/exit-gate-stage.XXXXXX")"
+          MANIFEST_FILE="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -rf "${STAGE_DIR}" "${MANIFEST_FILE}"' EXIT
+
+          shopt -s nullglob
+          artifacts=(dist/*.tar.gz dist/*.zip dist/checksums.txt)
+          if [ "${#artifacts[@]}" -eq 0 ]; then
+            echo "Error: no release artifacts found in dist/"
+            exit 1
+          fi
+          cp "${artifacts[@]}" "${STAGE_DIR}/"
+          if [ -s dist/CHANGELOG.md ]; then
+            cp dist/CHANGELOG.md "${STAGE_DIR}/EXIT_GATE_CHANGELOG"
+          fi
+
+          BASE_VER="$(printf '%s' "${RELEASE_TAG#v}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
+          BASE_VER="${BASE_VER:-0.0.0}"
+          STAGING_VERSION="${BASE_VER}-r${RUN_ID}-${RUN_ATTEMPT}"
+
+          gcloud artifacts generic upload \
+            --project=oss-exit-gate-prod \
+            --repository=apigee-go-gen--githubreleases \
+            --location=us \
+            --package=apigee-go-gen \
+            --version="${STAGING_VERSION}" \
+            --source-directory="${STAGE_DIR}"
+
+          IS_PRERELEASE=false
+          IS_LATEST=true
+          if printf '%s' "${RELEASE_TAG}" | grep -Eqi '-(alpha|beta|rc|pre|dev)'; then
+            IS_PRERELEASE=true
+            IS_LATEST=false
+          fi
+
+          jq -n \
+            --arg tag "${RELEASE_TAG}" \
+            --arg ver "${STAGING_VERSION}" \
+            --argjson pre "${IS_PRERELEASE}" \
+            --argjson latest "${IS_LATEST}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  packages: [
+                    {
+                      name: "apigee-go-gen",
+                      version: $ver
+                    }
+                  ]
+                }
+              ],
+              registry_config: {
+                github_releases: {
+                  name: $tag,
+                  tag: $tag,
+                  is_latest: $latest,
+                  is_draft: false,
+                  is_prerelease: $pre
+                }
+              }
+            }' > "${MANIFEST_FILE}"
+
+          unset CLOUDSDK_CORE_PROJECT
+          gcloud storage cp --if-generation-match=0 "${MANIFEST_FILE}" \
+            "gs://oss-exit-gate-prod-projects-bucket/apigee-go-gen/githubreleases/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
